@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GreaseySniffs
 // @namespace    https://sniffies.com/
-// @version      3.0.2
+// @version      3.0.3
 // @description  Filtering, CRM, chat badges and quick phrases for Sniffies. Transport-agnostic + self-diagnosing.
 // @match        https://sniffies.com/*
 // @match        https://*.sniffies.com/*
@@ -15,7 +15,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '3.0.2';
+    const VERSION = '3.0.3';
     const pageWin = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
     const DEBUG = false;
 
@@ -72,6 +72,8 @@
     const chatHistory = new Map();
     const markerIds = new WeakMap();
     const stats = { fetch: 0, xhr: 0, ws: 0, users: 0, chats: 0, lastUrl: '' };
+    const samplePayloads = [];
+    const seenObjectKeys = new Set();
     let chatDirty = false;
     let lastTarget = null;
 
@@ -131,8 +133,8 @@
     function normalizeRole(raw) {
         if (raw == null) return '';
         let s;
-        if (Array.isArray(raw)) s = raw.filter(v => typeof v === 'string').join(' ');
-        else if (typeof raw === 'object') s = Object.values(raw).filter(v => typeof v === 'string').join(' ');
+        if (Array.isArray(raw)) s = raw.filter(v => typeof v === 'string' || typeof v === 'number').join(' ');
+        else if (typeof raw === 'object') s = Object.values(raw).filter(v => typeof v === 'string' || typeof v === 'number').join(' ');
         else s = String(raw);
         return s.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_\-.]+/g, ' ')
             .replace(/[(){}\[\],/]/g, ' ').toLowerCase().replace(/\s+/g, ' ').trim();
@@ -145,25 +147,30 @@
             role,
             numeric: /^\d+$/.test(role),
             isVers: t.has('vers') || t.has('versatile'),
-            isBottom: t.has('bottom'),
+            isBottom: t.has('bottom') || t.has('btm'),
             isTop: t.has('top'),
             isSide: t.has('side'),
             isSub: t.has('sub') || t.has('submissive'),
             isDom: t.has('dom') || t.has('domme') || t.has('dominant'),
-            isPower: t.has('power'),
+            isPower: t.has('power') || t.has('pwr'),
             isPassive: t.has('passive'),
             isBreeder: t.has('breeder')
         };
     }
 
     const ID_KEYS = ['userId', 'user_id', 'profileId', 'profile_id', 'uid', 'id', '_id'];
-    const NAME_KEYS = ['name', 'userName', 'username', 'displayName', 'display_name', 'nickname', 'nick', 'handle'];
-    const ROLE_KEYS = ['attitude', 'attitudes', 'role', 'roles', 'position', 'attitudeName', 'userAttitude', 'sexualAttitude'];
-    const DESC_KEYS = ['description', 'about', 'bio', 'aboutMe', 'about_me', 'tagline', 'interests', 'bioText'];
+    const NAME_KEYS = ['name', 'userName', 'username', 'displayName', 'display_name', 'nickname', 'nick', 'handle', 'title', 'headline'];
+    const ROLE_KEYS = [
+        'attitude', 'attitudes', 'role', 'roles', 'position', 'positions',
+        'attitudeName', 'userAttitude', 'sexualAttitude', 'sexualPosition',
+        'sexual_position', 'positionName', 'roleName', 'spectrum', 'preference'
+    ];
+    const DESC_KEYS = ['description', 'about', 'bio', 'aboutMe', 'about_me', 'tagline', 'interests', 'bioText', 'body', 'details'];
     const BODY_KEYS = ['message', 'body', 'text', 'content', 'msg', 'messageText'];
-    const TS_KEYS = ['createdAt', 'created_at', 'timestamp', 'sentAt', 'sent_at', 'time', 'date', 'updatedAt'];
+    const TS_KEYS = ['createdAt', 'created_at', 'timestamp', 'sentAt', 'sent_at', 'time', 'date', 'updatedAt', 'lastMessageAt'];
 
     const looksLikeId = (v) => typeof v === 'string' && v.length >= 3 && v.length <= 64 && /^[A-Za-z0-9_.:@-]+$/.test(v);
+    const MONGO_ID = /^[0-9a-f]{24}$/i;
 
     function pick(obj, keys) {
         for (const k of keys) { const v = obj[k]; if (v != null && typeof v !== 'object') return v; }
@@ -184,22 +191,26 @@
     }
 
     function isMessageish(o) {
-        return BODY_KEYS.some(k => typeof o[k] === 'string' && o[k].length) &&
-            ID_KEYS.some(k => o[k] != null && typeof o[k] !== 'object');
+        return (o.senderId != null || o.sender_id != null || o.recipientId != null || o.receiverId != null || o.conversationId != null || o.chatId != null) &&
+            BODY_KEYS.some(k => typeof o[k] === 'string' && o[k].length);
     }
 
     function walk(node, depth, budget) {
-        if (!node || typeof node !== 'object' || depth > 10) return;
+        if (!node || typeof node !== 'object' || depth > 12) return;
         if (budget.n-- <= 0) return;
         if (Array.isArray(node)) { for (const n of node) walk(n, depth + 1, budget); return; }
+
+        if (seenObjectKeys.size < 120) {
+            for (const k of Object.keys(node)) seenObjectKeys.add(k);
+        }
 
         if (isMessageish(node)) {
             const peerCandidates = [
                 node.senderId, node.sender_id,
-                node.sender && typeof node.sender === 'object' ? node.sender.id : node.sender,
+                node.sender && typeof node.sender === 'object' ? (node.sender._id || node.sender.id || node.sender.userId) : node.sender,
                 node.recipientId, node.recipient_id,
                 node.receiverId, node.receiver_id,
-                node.toUserId, node.partnerId, node.participantId
+                node.toUserId, node.partnerId, node.participantId, node.otherUserId
             ];
             let t = null;
             for (const k of TS_KEYS) { t = parseTs(node[k]); if (t) break; }
@@ -217,20 +228,25 @@
                 }
             }
         } else {
-            const idRaw = pick(node, ID_KEYS);
-            const name = pick(node, NAME_KEYS);
+            // Also check nested profile/details sub-objects if present
+            const merged = (node.profile && typeof node.profile === 'object' && !Array.isArray(node.profile))
+                ? Object.assign({}, node.profile, node)
+                : node;
+
+            const idRaw = pick(merged, ID_KEYS);
+            const name = pick(merged, NAME_KEYS);
             let role, roleKnown = false;
             for (const k of ROLE_KEYS) {
-                const v = node[k];
+                const v = merged[k];
                 if (v != null && (typeof v !== 'object' || Array.isArray(v) || Object.keys(v).length > 0)) {
                     role = v;
                     roleKnown = true;
                     break;
                 }
             }
-            const desc = pick(node, DESC_KEYS);
+            const desc = pick(merged, DESC_KEYS);
             if (idRaw != null && looksLikeId(String(idRaw)) &&
-                (name !== undefined || roleKnown || (typeof desc === 'string' && desc))) {
+                (MONGO_ID.test(String(idRaw)) || name !== undefined || roleKnown || (typeof desc === 'string' && desc))) {
                 cacheUser({ id: idRaw, name, role, roleKnown, desc });
             }
         }
@@ -240,13 +256,17 @@
 
     const SKIP_URL = /sentry\.io|google-analytics|googletagmanager|hotjar|doubleclick|amplitude|mixpanel|googleapis\.com/i;
 
-    function ingestData(data, url, source) {
+    function ingestData(data, url, source, rawSample) {
         if (!data || typeof data !== 'object') return;
         stats[source] = (stats[source] || 0) + 1;
         stats.lastUrl = url || '';
-        const before = chatHistory.size;
-        walk(data, 0, { n: 30000 });
-        if (chatHistory.size !== before) scheduleFilter();
+        if (rawSample && samplePayloads.length < 6 && rawSample.length > 80) {
+            samplePayloads.push('[' + source + '] ' + rawSample.slice(0, 600));
+        }
+        const beforeUsers = profileCache.size;
+        const beforeChats = chatHistory.size;
+        walk(data, 0, { n: 40000 });
+        if (profileCache.size !== beforeUsers || chatHistory.size !== beforeChats) scheduleFilter();
         if (DEBUG) log(source, url, 'users:', profileCache.size, 'chats:', chatHistory.size);
     }
 
@@ -259,14 +279,14 @@
         if (c !== 123 && c !== 91) return;
         let data;
         try { data = JSON.parse(clean); } catch (e) { return; }
-        ingestData(data, url, source);
+        ingestData(data, url, source, clean);
     }
 
     function readBody(xhr, url) {
         try {
             if (url && SKIP_URL.test(url)) return;
             if (xhr.responseType === 'json') {
-                if (xhr.response) ingestData(xhr.response, url, 'xhr');
+                if (xhr.response) ingestData(xhr.response, url, 'xhr', JSON.stringify(xhr.response).slice(0, 600));
                 return;
             }
             if (xhr.responseType && xhr.responseType !== 'text') return;
@@ -315,7 +335,13 @@
                 function Patched(url, protocols) {
                     const ws = (protocols === undefined) ? new Native(url) : new Native(url, protocols);
                     try { ws.__gsUrl = String(url); } catch (e) { }
-                    ws.addEventListener('message', (ev) => { if (typeof ev.data === 'string') ingest(ev.data, ws.__gsUrl, 'ws'); });
+                    ws.addEventListener('message', (ev) => {
+                        if (typeof ev.data === 'string') {
+                            ingest(ev.data, ws.__gsUrl, 'ws');
+                        } else if (ev.data instanceof Blob) {
+                            ev.data.text().then(t => ingest(t, ws.__gsUrl, 'ws')).catch(() => { });
+                        }
+                    });
                     return ws;
                 }
                 Patched.prototype = Native.prototype;
@@ -328,35 +354,61 @@
         log('transports installed (fetch/XHR/WebSocket).');
     }
 
+    // Target top-level map markers and chat items (not nested inner avatar divs)
     const MARKER_SEL = [
-        '[data-testid="markerUserContainer"]',
         '.maplibregl-marker',
+        '[data-testid="markerUserContainer"]',
         '.chat-list-item',
-        '[class*="marker"]',
         '[class*="chat-item"]'
     ].join(',');
 
     const ID_ATTR = /^(data-.*(user|profile|owner|member|account).*(id|uid)|data-userid|data-uid|data-id|data-key)$/i;
     const UUIDISH = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+    const ASSET_ID_RE = /sniffiesassets\.com\/([0-9a-f]{24})\b/i;
 
     function candidatesFor(el) {
         const out = [];
         const push = (v) => { if (v != null && looksLikeId(String(v)) && out.indexOf(String(v)) === -1) out.push(String(v)); };
         try {
+            // 1. Check inner [data-testid="markerUserContainer"] id first (Sniffies puts Mongo ObjectId here!)
+            const innerUser = el.getAttribute('data-testid') === 'markerUserContainer'
+                ? el
+                : el.querySelector('[data-testid="markerUserContainer"], .marker-container.user[id]');
+            if (innerUser && innerUser.id && !/^maplibre|^marker-\d|^:r/i.test(innerUser.id)) {
+                push(innerUser.id);
+            }
+
+            // 2. Check element's own id and data-* attributes
+            if (el.id && !/^maplibre|^marker-\d|^:r/i.test(el.id)) push(el.id);
             for (const a of el.attributes) {
                 if (ID_ATTR.test(a.name)) push(a.value);
                 else if (/^data-/.test(a.name) && /(user|profile|owner|member|uid)/i.test(a.name)) push(a.value);
             }
-            if (el.id && !/^maplibre|^marker-\d|^:r/i.test(el.id)) push(el.id);
+
+            // 3. Check background-image URLs (e.g. https://profile.sniffiesassets.com/692865b74e821a81b227b5ec/...)
+            const bgEl = el.querySelector('[style*="sniffiesassets.com"], [data-testid="cv-marker-avatar-image"]');
+            if (bgEl) {
+                const st = bgEl.getAttribute('style') || '';
+                const m = st.match(ASSET_ID_RE);
+                if (m) push(m[1]);
+            }
+
+            // 4. Check any descendant with a 24-hex Mongo ObjectId as its id
+            const idChild = el.querySelector('[id]');
+            if (idChild && MONGO_ID.test(idChild.id)) push(idChild.id);
+
+            // 5. Check profile links and img[src]
             const link = el.querySelector('a[href*="/profile/"]');
             if (link) { const m = (link.getAttribute('href') || '').match(/\/profile\/([^/?#]+)/); if (m) push(m[1]); }
             const img = el.querySelector('img[src]');
             if (img) {
                 const src = img.getAttribute('src') || '';
+                const am = src.match(ASSET_ID_RE);
+                if (am) push(am[1]);
                 const u = src.match(/[?&](?:userId|user_id|profileId|profile_id|id)=([^&#]+)/i);
                 if (u) push(decodeURIComponent(u[1]));
                 const g = src.match(UUIDISH); if (g) push(g[0]);
-                src.split('/').forEach(seg => { if (/^[A-Za-z0-9_-]{16,64}$/.test(seg)) push(seg); });
+                src.split('/').forEach(seg => { if (/^[0-9a-f]{24}$/i.test(seg)) push(seg); });
             }
         } catch (e) { }
         return out;
@@ -366,9 +418,9 @@
         if (!isEl(el)) return '';
         let rec = markerIds.get(el);
         if (!rec) { rec = { id: '', candidates: [], sig: '' }; markerIds.set(el, rec); }
-        const img = el.querySelector('img[src]');
+        const inner = el.querySelector('[data-testid="markerUserContainer"], [id]');
         const sig = (typeof el.className === 'string' ? el.className : '') + '|' +
-            el.attributes.length + '|' + (img ? img.getAttribute('src') : '');
+            (el.id || '') + '|' + (inner ? inner.id : '');
         if (sig !== rec.sig) {
             rec.sig = sig;
             rec.candidates = candidatesFor(el);
@@ -654,7 +706,7 @@
         TEXTAREAS.forEach(pair => {
             const el = document.getElementById(pair[0]); if (!el) return;
             el.value = appState[pair[1]] == null ? '' : appState[pair[1]];
-            el.addEventListener('input', (e) => { appState[pair[1]] = e.target.value; saveState(); });
+            el.addEventListener('input', (e) => { appState[pair[1]] = e.target.value; saveState(); };
         });
     }
 
@@ -669,17 +721,27 @@
             const txt = 'GS v' + VERSION + ' U' + profileCache.size + ' C' + chatHistory.size;
             if (l.textContent !== txt) l.textContent = txt;
         }
-        const markers = document.querySelectorAll(MARKER_SEL);
-        let resolved = 0;
+        const allMarkers = document.querySelectorAll(MARKER_SEL);
+        const topMarkers = [];
+        for (let i = 0; i < allMarkers.length; i++) {
+            const m = allMarkers[i];
+            if (!m.parentElement || !m.parentElement.closest(MARKER_SEL)) topMarkers.push(m);
+        }
+        let resolved = 0, matchedCache = 0;
         try {
-            for (let i = 0; i < markers.length; i++) if (resolveId(markers[i])) resolved++;
+            for (let i = 0; i < topMarkers.length; i++) {
+                const id = resolveId(topMarkers[i]);
+                if (id) {
+                    resolved++;
+                    if (profileCache.has(id)) matchedCache++;
+                }
+            }
         } catch (e) { resolved = -1; }
         const s = document.getElementById('gs-stats');
         if (s) {
-            s.innerHTML = 'v' + VERSION + ' | markers <b>' + markers.length + '</b> | resolved <b>' + resolved +
-                '</b> | users <b>' + profileCache.size + '</b> | chatted <b>' + chatHistory.size + '</b><br>' +
-                'payloads fetch:' + stats.fetch + ' xhr:' + stats.xhr + ' ws:' + stats.ws + ' | mutations:' + mutations +
-                (resolved <= 0 && markers.length ? '<br><span style="color:#ff7575">No marker ids resolved - see Diagnose.</span>' : '');
+            s.innerHTML = 'v' + VERSION + ' | markers <b>' + topMarkers.length + '</b> | id-resolved <b>' + resolved +
+                '</b> (cached: <b>' + matchedCache + '</b>) | users <b>' + profileCache.size + '</b> | chatted <b>' + chatHistory.size + '</b><br>' +
+                'payloads fetch:' + stats.fetch + ' xhr:' + stats.xhr + ' ws:' + stats.ws + ' | mutations:' + mutations;
         }
         const dg = document.getElementById('gs-diag');
         if (!dg) return;
@@ -687,17 +749,20 @@
             const roles = new Map();
             profileCache.forEach(p => { const r = normalizeRole(p.role) || '(none)'; roles.set(r, (roles.get(r) || 0) + 1); });
             const top = [...roles.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(e => e[0] + ' x' + e[1]).join('\n') || '(none yet)';
-            const m0 = markers[0];
+            const m0 = topMarkers[0];
+            const sampleUsers = [...profileCache.entries()].slice(0, 3).map(e => e[0] + ': ' + JSON.stringify(e[1])).join('\n');
             dg.textContent =
                 'version   ' + VERSION + '\n' +
                 'Transports  fetch=' + stats.fetch + '  xhr=' + stats.xhr + '  ws=' + stats.ws + '\n' +
-                'Users parsed=' + stats.users + '   chat events=' + stats.chats + '\n' +
-                'markers=' + markers.length + '  resolved=' + resolved + '\n' +
+                'Users parsed=' + stats.users + ' (cached=' + profileCache.size + ')  chat events=' + stats.chats + '\n' +
+                'markers=' + topMarkers.length + '  resolved=' + resolved + '  matchedCache=' + matchedCache + '\n' +
                 'Last payload URL: ' + (stats.lastUrl || '(none)') + '\n\n' +
                 'Roles seen:\n' + top + '\n\n' +
+                'Sample cached users:\n' + (sampleUsers || '(none)') + '\n\n' +
+                'Object keys seen in payloads:\n' + [...seenObjectKeys].slice(0, 80).join(', ') + '\n\n' +
+                'Sample payloads:\n' + (samplePayloads.slice(0, 3).join('\n---\n') || '(none)') + '\n\n' +
                 'Marker id candidates (first marker):\n' +
-                (m0 ? JSON.stringify(candidatesFor(m0)) : '(no markers on screen)') + '\n\n' +
-                'First marker HTML:\n' + (m0 ? m0.outerHTML.slice(0, 900) : '(none)');
+                (m0 ? JSON.stringify(candidatesFor(m0)) : '(no markers on screen)');
         } catch (e) {
             dg.textContent = 'diagnostic threw: ' + ((e && e.message) || e) +
                 '\nversion ' + VERSION + ' | fetch:' + stats.fetch + ' xhr:' + stats.xhr + ' ws:' + stats.ws;
@@ -859,7 +924,7 @@
 
             '<div id="gs-p-diag" class="gs-panel" style="display:none">' +
             '<strong>Diagnose</strong>' +
-            '<p style="font-size:11px;color:#8ea0ba;margin:4px 0 8px">If markers appear but ids do not resolve, the site markup changed. Send me these two blocks.</p>' +
+            '<p style="font-size:11px;color:#8ea0ba;margin:4px 0 8px">Click Copy report and paste it to see payload keys and resolved markers.</p>' +
             '<div id="gs-diag" class="gs-mono"></div>' +
             '<div style="margin-top:8px;display:flex;gap:6px">' +
             '<button id="gs-copy" class="gs-btn2">Copy report</button>' +
@@ -1066,36 +1131,8 @@
         stats: stats,
         state: () => appState,
         report: () => {
-            const ms = document.querySelectorAll(MARKER_SEL);
-            let resolved = 0;
-            for (let i = 0; i < ms.length; i++) if (resolveId(ms[i])) resolved++;
-            const roles = new Map();
-            profileCache.forEach(p => { const r = normalizeRole(p.role) || '(none)'; roles.set(r, (roles.get(r) || 0) + 1); });
-            return [
-                'GreaseySniffs v' + VERSION,
-                'transports  fetch=' + stats.fetch + ' xhr=' + stats.xhr + ' ws=' + stats.ws,
-                'users=' + profileCache.size + ' (parsed ' + stats.users + ')  chats=' + chatHistory.size,
-                'markers=' + ms.length + ' resolved=' + resolved,
-                'lastUrl=' + (stats.lastUrl || '(none)'),
-                '',
-                'ROLES SEEN:',
-                ...[...roles.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(e => '  ' + e[0] + ' x' + e[1]),
-                '',
-                'FIRST MARKER HTML:',
-                '  ' + (ms[0] ? ms[0].outerHTML.slice(0, 1200).replace(/\s+/g, ' ') : '(none)'),
-                '',
-                'SAMPLE CACHED USERS:',
-                ...[...profileCache.entries()].slice(0, 5).map(e => '  ' + e[0] + ' => ' + JSON.stringify(e[1]))
-            ].join('\n');
-        },
-        scan: () => {
-            const ms = document.querySelectorAll(MARKER_SEL);
-            return {
-                markers: ms.length,
-                resolved: Array.prototype.filter.call(ms, m => !!resolveId(m)).length,
-                sample: ms[0] ? ms[0].outerHTML.slice(0, 700) : null,
-                candidates: ms[0] ? candidatesFor(ms[0]) : []
-            };
+            const dg = document.getElementById('gs-diag');
+            return dg ? dg.textContent : 'Open dashboard Diagnose tab first';
         }
     };
 })();
