@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         SniffieMonkey
+// @name         GreaseySniffs
 // @namespace    https://sniffies.com/
-// @version      3.0.5
+// @version      3.0.6
 // @description  Filtering, CRM, chat badges and quick phrases for Sniffies. Transport-agnostic + self-diagnosing.
 // @match        https://sniffies.com/*
 // @match        https://*.sniffies.com/*
@@ -15,21 +15,21 @@
 (function () {
     'use strict';
 
-    const VERSION = '3.0.5';
+    const VERSION = '3.0.6';
     const pageWin = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
     const DEBUG = false;
 
-    const log = (...a) => console.log('[SniffieMonkey]', ...a);
-    const warn = (...a) => console.warn('[SniffieMonkey]', ...a);
+    const log = (...a) => console.log('[GreaseySniffs]', ...a);
+    const warn = (...a) => console.warn('[GreaseySniffs]', ...a);
 
-    if (pageWin.__SniffieMonkey_ACTIVE__) {
-        console.error('[SniffieMonkey] Another copy is already running. Disable older copies and reload.');
-        const banner = () => showBanner('Duplicate SniffieMonkey detected - disable older versions, then reload.');
+    if (pageWin.__GreaseySniffs_ACTIVE__) {
+        console.error('[GreaseySniffs] Another copy is already running. Disable older copies and reload.');
+        const banner = () => showBanner('Duplicate GreaseySniffs detected - disable older copies, then reload.');
         if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', banner, { once: true });
         else banner();
         return;
     }
-    pageWin.__SniffieMonkey_ACTIVE__ = true;
+    pageWin.__GreaseySniffs_ACTIVE__ = true;
 
     const KEY = {
         state: 'sniffiesSoftFilterState_v2',
@@ -72,7 +72,9 @@
     const chatHistory = new Map();
     const markerIds = new WeakMap();
     const stats = { fetch: 0, xhr: 0, ws: 0, users: 0, chats: 0, lastUrl: '' };
-    const sampleUserObjects = [];
+    const sampleChatObjects = [];
+    const seenUrls = [];
+    let selfUserId = '';
     let chatDirty = false;
     let lastTarget = null;
 
@@ -113,11 +115,11 @@
     const isEl = (n) => !!n && n.nodeType === 1;
 
     function parseTs(v) {
-        if (typeof v === 'number' && isFinite(v)) return v > 1e12 ? v : v * 1000;
+        if (typeof v === 'number' && isFinite(v) && v > 946684800) return v > 1e12 ? v : v * 1000;
         if (typeof v === 'string' && v) {
             if (/^\d{10,13}$/.test(v)) { const n = Number(v); return n > 1e12 ? n : n * 1000; }
             const p = Date.parse(v);
-            if (!Number.isNaN(p)) return p;
+            if (!Number.isNaN(p) && p > 946684800000) return p;
         }
         return null;
     }
@@ -165,8 +167,12 @@
         'sexual_position', 'positionName', 'roleName', 'preference', 'expression'
     ];
     const DESC_KEYS = ['blurb', 'description', 'about', 'bio', 'aboutMe', 'about_me', 'tagline', 'interests', 'bioText', 'details'];
-    const BODY_KEYS = ['message', 'body', 'text', 'content', 'msg', 'messageText'];
-    const TS_KEYS = ['createdAt', 'created_at', 'timestamp', 'sentAt', 'sent_at', 'time', 'date', 'updatedAt', 'lastMessageAt'];
+    const BODY_KEYS = ['message', 'body', 'text', 'content', 'msg', 'messageText', 'lastMessageText', 'preview', 'snippet'];
+    const TS_KEYS = [
+        'lastMessageAt', 'lastMessageTime', 'lastActivityAt', 'last_message_at',
+        'updatedAt', 'updated_at', 'sentAt', 'sent_at', 'createdAt', 'created_at',
+        'timestamp', 'time', 'date'
+    ];
 
     const looksLikeId = (v) => typeof v === 'string' && v.length >= 3 && v.length <= 64 && /^[A-Za-z0-9_.:@-]+$/.test(v);
     const MONGO_ID = /^[0-9a-f]{24}$/i;
@@ -178,6 +184,20 @@
             if (v != null && typeof v !== 'object' && String(v).trim() !== '') return v;
         }
         return undefined;
+    }
+
+    function recordChat(rawId, ts) {
+        if (rawId == null) return;
+        const id = String(rawId);
+        if (!MONGO_ID.test(id) && !looksLikeId(id)) return;
+        if (selfUserId && id === selfUserId) return;
+        const t = ts || Date.now();
+        if (t > (chatHistory.get(id) || 0)) {
+            chatHistory.delete(id);
+            chatHistory.set(id, t);
+            chatDirty = true;
+            stats.chats++;
+        }
     }
 
     function cacheUser(rec) {
@@ -199,7 +219,6 @@
         let name;
         let hasProfileData = false;
 
-        // Collect all sub-objects where Sniffies nests user profile fields
         const p = (node.profile && typeof node.profile === 'object') ? node.profile : null;
         const ext = (p && p.extended && typeof p.extended === 'object') ? p.extended :
             ((node.extended && typeof node.extended === 'object') ? node.extended : null);
@@ -235,15 +254,76 @@
 
         const role = roleParts.join(' ').trim();
         const desc = descParts.join(' ').trim();
-        // If this payload had a profile/extended object (or explicit role), we know whether they have a role or left it Unspecified
         const roleKnown = Boolean(role) || Boolean(ext && ext.sexuality) || Boolean(p && ('extended' in p || 'blurb' in p));
 
         return { name, role, roleKnown, desc, hasProfileData };
     }
 
-    function isMessageish(o) {
-        return (o.senderId != null || o.sender_id != null || o.recipientId != null || o.receiverId != null || o.conversationId != null || o.chatId != null) &&
-            BODY_KEYS.some(k => typeof o[k] === 'string' && o[k].length);
+    function looksLikeChatNode(o) {
+        if (!o || typeof o !== 'object') return false;
+        // Check explicit chat/message/thread properties
+        if (o.senderId != null || o.sender_id != null || o.recipientId != null || o.receiverId != null ||
+            o.conversationId != null || o.chatId != null || o.threadId != null || o.roomId != null ||
+            o.lastMessage != null || o.last_message != null || o.unreadCount != null ||
+            o.fromUserId != null || o.toUserId != null || o.otherUserId != null || o.peerId != null ||
+            Array.isArray(o.participants) || Array.isArray(o.messages) || Array.isArray(o.chats) ||
+            Array.isArray(o.conversations) || Array.isArray(o.threads)) {
+            return true;
+        }
+        if ((o.from != null || o.to != null || o.sender != null || o.recipient != null) &&
+            BODY_KEYS.some(k => typeof o[k] === 'string' && o[k].length)) {
+            return true;
+        }
+        return false;
+    }
+
+    function extractChatPeers(node) {
+        if (sampleChatObjects.length < 5) {
+            try {
+                const s = JSON.stringify(node).slice(0, 500);
+                if (!sampleChatObjects.includes(s)) sampleChatObjects.push(s);
+            } catch (e) { }
+        }
+
+        let t = null;
+        for (const k of TS_KEYS) { t = parseTs(node[k]); if (t) break; }
+        if (!t && node.lastMessage && typeof node.lastMessage === 'object') {
+            for (const k of TS_KEYS) { t = parseTs(node.lastMessage[k]); if (t) break; }
+        }
+        if (!t) t = Date.now();
+
+        const candidates = [
+            node.senderId, node.sender_id, node.fromUserId, node.from_user_id,
+            node.recipientId, node.recipient_id, node.receiverId, node.receiver_id,
+            node.toUserId, node.to_user_id, node.partnerId, node.participantId,
+            node.otherUserId, node.peerId, node.targetUserId, node.chatUserId,
+            typeof node.from === 'string' ? node.from : (node.from && (node.from._id || node.from.id || node.from.userId)),
+            typeof node.to === 'string' ? node.to : (node.to && (node.to._id || node.to.id || node.to.userId)),
+            typeof node.sender === 'string' ? node.sender : (node.sender && (node.sender._id || node.sender.id || node.sender.userId)),
+            typeof node.recipient === 'string' ? node.recipient : (node.recipient && (node.recipient._id || node.recipient.id || node.recipient.userId)),
+            typeof node.otherUser === 'string' ? node.otherUser : (node.otherUser && (node.otherUser._id || node.otherUser.id || node.otherUser.userId)),
+            typeof node.peer === 'string' ? node.peer : (node.peer && (node.peer._id || node.peer.id || node.peer.userId)),
+            typeof node.user === 'string' ? node.user : (node.user && (node.user._id || node.user.id || node.user.userId))
+        ];
+
+        if (Array.isArray(node.participants)) {
+            for (const p of node.participants) {
+                if (typeof p === 'string') candidates.push(p);
+                else if (p && typeof p === 'object') candidates.push(p._id || p.id || p.userId || p.participantId);
+            }
+        }
+        if (Array.isArray(node.users)) {
+            for (const u of node.users) {
+                if (typeof u === 'string') candidates.push(u);
+                else if (u && typeof u === 'object') candidates.push(u._id || u.id || u.userId);
+            }
+        }
+
+        for (const rawId of candidates) {
+            if (rawId != null && MONGO_ID.test(String(rawId))) {
+                recordChat(String(rawId), t);
+            }
+        }
     }
 
     function walk(node, depth, budget) {
@@ -251,47 +331,27 @@
         if (budget.n-- <= 0) return;
         if (Array.isArray(node)) { for (const n of node) walk(n, depth + 1, budget); return; }
 
-        // If node wraps `{ user: { data: { _id, profile: ... } } }` or `{ data: { _id, profile: ... } }`
-        if (isMessageish(node)) {
-            const peerCandidates = [
-                node.senderId, node.sender_id,
-                node.sender && typeof node.sender === 'object' ? (node.sender._id || node.sender.id || node.sender.userId) : node.sender,
-                node.recipientId, node.recipient_id,
-                node.receiverId, node.receiver_id,
-                node.toUserId, node.partnerId, node.participantId, node.otherUserId
-            ];
-            let t = null;
-            for (const k of TS_KEYS) { t = parseTs(node[k]); if (t) break; }
-            if (t) {
-                for (const rawId of peerCandidates) {
-                    if (rawId != null && looksLikeId(String(rawId))) {
-                        const id = String(rawId);
-                        if (t > (chatHistory.get(id) || 0)) {
-                            chatHistory.delete(id);
-                            chatHistory.set(id, t);
-                            chatDirty = true;
-                            stats.chats++;
-                        }
-                    }
-                }
-            }
-        } else {
-            const idRaw = pick(node, ID_KEYS) || (node.data && typeof node.data === 'object' ? pick(node.data, ID_KEYS) : undefined);
-            const targetNode = (node.data && typeof node.data === 'object' && node.data.profile) ? node.data : node;
-            if (idRaw != null && looksLikeId(String(idRaw))) {
-                const info = extractRoleAndDesc(targetNode);
-                if (MONGO_ID.test(String(idRaw)) || info.hasProfileData || info.name || info.role || info.desc) {
-                    if (sampleUserObjects.length < 3 && (info.hasProfileData || info.role || info.desc)) {
-                        try { sampleUserObjects.push(JSON.stringify(targetNode).slice(0, 700)); } catch (e) { }
-                    }
-                    cacheUser({
-                        id: idRaw,
-                        name: info.name,
-                        role: info.role,
-                        roleKnown: info.roleKnown,
-                        desc: info.desc
-                    });
-                }
+        // Detect own user ID if present in initial config payload (`user: { data: { _id: ... } }`)
+        if (!selfUserId && node.user && node.user.data && typeof node.user.data._id === 'string') {
+            selfUserId = node.user.data._id;
+        }
+
+        if (looksLikeChatNode(node)) {
+            extractChatPeers(node);
+        }
+
+        const idRaw = pick(node, ID_KEYS) || (node.data && typeof node.data === 'object' ? pick(node.data, ID_KEYS) : undefined);
+        const targetNode = (node.data && typeof node.data === 'object' && node.data.profile) ? node.data : node;
+        if (idRaw != null && looksLikeId(String(idRaw))) {
+            const info = extractRoleAndDesc(targetNode);
+            if (MONGO_ID.test(String(idRaw)) || info.hasProfileData || info.name || info.role || info.desc) {
+                cacheUser({
+                    id: idRaw,
+                    name: info.name,
+                    role: info.role,
+                    roleKnown: info.roleKnown,
+                    desc: info.desc
+                });
             }
         }
 
@@ -300,10 +360,25 @@
 
     const SKIP_URL = /sentry\.io|google-analytics|googletagmanager|hotjar|doubleclick|amplitude|mixpanel|googleapis\.com/i;
 
-    function ingestData(data, url, source) {
+    function recordUrl(url, source) {
+        if (!url) return;
+        const m = url.match(/[?&]userId=([0-9a-f]{24})/i);
+        if (m && !selfUserId) selfUserId = m[1];
+        const short = '[' + source + '] ' + url.replace(/\?.*$/, '');
+        if (seenUrls.length < 25 && !seenUrls.includes(short)) seenUrls.push(short);
+    }
+
+    function ingestData(data, url, source, rawText) {
         if (!data || typeof data !== 'object') return;
         stats[source] = (stats[source] || 0) + 1;
         stats.lastUrl = url || '';
+        recordUrl(url, source);
+
+        if (rawText && sampleChatObjects.length < 5 && /"message|"chat|"conversation|"recipient|"sender|"inbox|"thread/i.test(rawText)) {
+            const snip = '[' + source + ' ' + (url || '').slice(0, 60) + '] ' + rawText.slice(0, 500);
+            if (!sampleChatObjects.includes(snip)) sampleChatObjects.push(snip);
+        }
+
         const beforeUsers = stats.users;
         const beforeChats = chatHistory.size;
         walk(data, 0, { n: 50000 });
@@ -320,14 +395,14 @@
         if (c !== 123 && c !== 91) return;
         let data;
         try { data = JSON.parse(clean); } catch (e) { return; }
-        ingestData(data, url, source);
+        ingestData(data, url, source, clean);
     }
 
     function readBody(xhr, url) {
         try {
             if (url && SKIP_URL.test(url)) return;
             if (xhr.responseType === 'json') {
-                if (xhr.response) ingestData(xhr.response, url, 'xhr');
+                if (xhr.response) ingestData(xhr.response, url, 'xhr', JSON.stringify(xhr.response));
                 return;
             }
             if (xhr.responseType && xhr.responseType !== 'text') return;
@@ -351,7 +426,7 @@
                 hooked.__gs = true;
                 pageWin.fetch = hooked;
             }
-        } catch (e) { console.error('[SniffieMonkey] fetch hook failed', e); }
+        } catch (e) { console.error('[GreaseySniffs] fetch hook failed', e); }
 
         try {
             const proto = pageWin.XMLHttpRequest && pageWin.XMLHttpRequest.prototype;
@@ -368,7 +443,7 @@
                 pSend.__gs = true;
                 proto.send = pSend;
             }
-        } catch (e) { console.error('[SniffieMonkey] XHR hook failed', e); }
+        } catch (e) { console.error('[GreaseySniffs] XHR hook failed', e); }
 
         try {
             const Native = pageWin.WebSocket;
@@ -390,9 +465,34 @@
                 Patched.__gs = true;
                 pageWin.WebSocket = Patched;
             }
-        } catch (e) { console.error('[SniffieMonkey] WebSocket hook failed', e); }
+        } catch (e) { console.error('[GreaseySniffs] WebSocket hook failed', e); }
 
         log('transports installed (fetch/XHR/WebSocket).');
+    }
+
+    // Also scan DOM chat list items if the user opens their inbox in the UI
+    const CHAT_DOM_SEL = [
+        '.chat-list-item',
+        '[class*="chat-item"]',
+        '[class*="conversation-item"]',
+        '[class*="inbox-item"]',
+        '[data-testid*="chat" i]',
+        '[data-testid*="conversation" i]',
+        '[data-testid*="inbox" i]'
+    ].join(',');
+
+    function scanDomForChats() {
+        try {
+            const items = document.querySelectorAll(CHAT_DOM_SEL);
+            for (let i = 0; i < items.length; i++) {
+                const cands = candidatesFor(items[i]);
+                for (const id of cands) {
+                    if (MONGO_ID.test(id) && id !== selfUserId && !chatHistory.has(id)) {
+                        recordChat(id, Date.now());
+                    }
+                }
+            }
+        } catch (e) { }
     }
 
     const MARKER_SEL = [
@@ -492,6 +592,7 @@
         applying = true;
         let hCount = 0;
         try {
+            scanDomForChats();
             const markers = document.querySelectorAll(MARKER_SEL);
             const now = Date.now(), day = 86400000;
             for (let i = 0; i < markers.length; i++) {
@@ -537,7 +638,8 @@
             if (appState.hideAnyChats) hide = true;
             else if (appState.hideRecentChats24h && (now - last) < day) hide = true;
         }
-        if (!hide && appState.showOnlyChats && chatHistory.size && !last) hide = true;
+        // Note: removed `chatHistory.size` guard so "Show ONLY chatted" hides unchatted users even if 0 chats are known yet
+        if (!hide && appState.showOnlyChats && !last) hide = true;
 
         if (hide) {
             marker.classList.add('gs-hide');
@@ -652,6 +754,7 @@
         const input = findComposer();
         if (!input) { warn('Chat input not found - open the conversation first.'); showBanner('Open a conversation first.'); return; }
         setNativeValue(input, text);
+        if (lastTarget && lastTarget.id) recordChat(lastTarget.id, Date.now());
         try { input.focus(); } catch (e) { }
         setTimeout(() => {
             const btn = document.querySelector('button[aria-label*="send" i], button[title*="send" i], form button[type="submit"]');
@@ -669,9 +772,10 @@
             if (!m) return;
             const id = resolveId(m);
             if (!id) { warn('Right-clicked a marker with no resolvable id.'); return; }
+            lastTarget = { id, t: Date.now() };
             e.preventDefault();
             showCtx(e.clientX, e.clientY, id);
-        } catch (err) { console.error('[SniffieMonkey] contextmenu', err); }
+        } catch (err) { console.error('[GreaseySniffs] contextmenu', err); }
     }, true);
 
     document.addEventListener('click', (e) => {
@@ -763,7 +867,7 @@
     function updateStats() {
         const l = document.getElementById('gs-launcher');
         if (l) {
-            const txt = 'GS v' + VERSION + ' U' + profileCache.size + ' H' + hiddenCount;
+            const txt = 'GS v' + VERSION + ' U' + profileCache.size + ' H' + hiddenCount + ' C' + chatHistory.size;
             if (l.textContent !== txt) l.textContent = txt;
         }
         const allMarkers = document.querySelectorAll(MARKER_SEL);
@@ -785,8 +889,8 @@
         const s = document.getElementById('gs-stats');
         if (s) {
             s.innerHTML = 'v' + VERSION + ' | markers <b>' + topMarkers.length + '</b> | hidden <b>' + hiddenCount +
-                '</b> | cached <b>' + matchedCache + '/' + resolved + '</b> | users <b>' + profileCache.size + '</b><br>' +
-                'payloads fetch:' + stats.fetch + ' xhr:' + stats.xhr + ' ws:' + stats.ws + ' | chats:' + chatHistory.size;
+                '</b> | cached <b>' + matchedCache + '/' + resolved + '</b> | chatted <b>' + chatHistory.size + '</b><br>' +
+                'payloads fetch:' + stats.fetch + ' xhr:' + stats.xhr + ' ws:' + stats.ws + ' | users:' + profileCache.size;
         }
         const dg = document.getElementById('gs-diag');
         if (!dg) return;
@@ -799,18 +903,20 @@
                 if (p.role) withRole++;
                 if (p.desc) withDesc++;
             });
-            const top = [...roles.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(e => e[0] + ' x' + e[1]).join('\n') || '(none yet)';
-            const richUsers = [...profileCache.entries()].filter(e => e[1].role || e[1].desc).slice(0, 5)
-                .map(e => e[0] + ': ' + JSON.stringify(e[1])).join('\n');
+            const top = [...roles.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(e => e[0] + ' x' + e[1]).join('\n') || '(none yet)';
+            const lsKeys = [];
+            try { for (let i = 0; i < localStorage.length; i++) lsKeys.push(localStorage.key(i)); } catch (e) { }
             dg.textContent =
                 'version   ' + VERSION + '\n' +
+                'selfUserId=' + (selfUserId || '(unknown)') + '\n' +
                 'Transports  fetch=' + stats.fetch + '  xhr=' + stats.xhr + '  ws=' + stats.ws + '\n' +
                 'Users cached=' + profileCache.size + ' (withRole=' + withRole + ', withDesc=' + withDesc + ')\n' +
-                'markers=' + topMarkers.length + '  resolved=' + resolved + '  hidden=' + hiddenCount + '\n' +
-                'Last payload URL: ' + (stats.lastUrl || '(none)') + '\n\n' +
-                'Roles seen:\n' + top + '\n\n' +
-                'Sample users with role/desc:\n' + (richUsers || '(none yet)') + '\n\n' +
-                'Sample raw user objects:\n' + (sampleUserObjects.join('\n---\n') || '(none yet)');
+                'Chats tracked=' + chatHistory.size + ' (events=' + stats.chats + ')\n' +
+                'markers=' + topMarkers.length + '  resolved=' + resolved + '  hidden=' + hiddenCount + '\n\n' +
+                'URLs seen:\n' + (seenUrls.join('\n') || '(none)') + '\n\n' +
+                'localStorage keys:\n' + (lsKeys.join(', ') || '(none)') + '\n\n' +
+                'Chat / Inbox samples:\n' + (sampleChatObjects.join('\n---\n') || '(none yet - open Inbox/Chats tab on site)') + '\n\n' +
+                'Roles seen:\n' + top;
         } catch (e) {
             dg.textContent = 'diagnostic threw: ' + ((e && e.message) || e) +
                 '\nversion ' + VERSION + ' | fetch:' + stats.fetch + ' xhr:' + stats.xhr + ' ws:' + stats.ws;
@@ -901,7 +1007,7 @@
 
         const l = document.createElement('button');
         l.id = 'gs-launcher';
-        l.textContent = 'GS v' + VERSION + ' U0 H0';
+        l.textContent = 'GS v' + VERSION + ' U0 H0 C0';
         l.style.cssText = 'position:fixed;bottom:18px;left:18px;z-index:999999;background:rgba(15,20,30,.95);' +
             'color:#eef4ff;border:1px solid rgba(255,255,255,.2);border-radius:20px;padding:8px 14px;' +
             'font:bold 12px system-ui,sans-serif;cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,.5)';
@@ -921,7 +1027,7 @@
 
         d.innerHTML =
             '<div class="gs-row" style="padding:11px 14px;border-bottom:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.05)">' +
-            '<strong style="font-size:14px">SniffieMonkey v' + VERSION + '</strong>' +
+            '<strong style="font-size:14px">GreaseySniffs v' + VERSION + '</strong>' +
             '<button id="gs-close" class="gs-btn2">✕</button></div>' +
             '<div style="display:flex;border-bottom:1px solid rgba(255,255,255,.1)">' + tabs + '</div>' +
             '<div style="padding:14px;overflow-y:auto;flex:1">' +
@@ -972,7 +1078,7 @@
 
             '<div id="gs-p-diag" class="gs-panel" style="display:none">' +
             '<strong>Diagnose</strong>' +
-            '<p style="font-size:11px;color:#8ea0ba;margin:4px 0 8px">Click Copy report and paste it to see roles and user structures.</p>' +
+            '<p style="font-size:11px;color:#8ea0ba;margin:4px 0 8px">Open your Sniffies Inbox/Messages, then click Copy report.</p>' +
             '<div id="gs-diag" class="gs-mono"></div>' +
             '<div style="margin-top:8px;display:flex;gap:6px">' +
             '<button id="gs-copy" class="gs-btn2">Copy report</button>' +
@@ -1002,7 +1108,7 @@
         d.querySelector('#gs-refresh').onclick = () => { renderCRM(); updateStats(); };
         d.querySelector('#gs-rescan').onclick = () => { scheduleFilter(); updateStats(); };
         d.querySelector('#gs-copy').onclick = () => {
-            const t = 'SniffieMonkey v' + VERSION + '\n' + document.getElementById('gs-diag').textContent;
+            const t = 'GreaseySniffs v' + VERSION + '\n' + document.getElementById('gs-diag').textContent;
             if (navigator.clipboard) navigator.clipboard.writeText(t).then(() => showBanner('Report copied.'));
         };
         d.querySelectorAll('.gs-tab').forEach(t => { t.onclick = () => switchTab(t.dataset.target); });
@@ -1032,7 +1138,7 @@
     }
 
     const CLIENT_ID = 'YOUR_CLIENT_ID.apps.googleusercontent.com';
-    const FILE = 'SniffieMonkey_backup.json';
+    const FILE = 'GreaseySniffs_backup.json';
     const authHeaders = () => ({ Authorization: 'Bearer ' + driveToken, 'Content-Type': 'application/json' });
     const loginUrl = () => 'https://accounts.google.com/o/oauth2/v2/auth?client_id=' + CLIENT_ID +
         '&redirect_uri=' + encodeURIComponent('https://sniffies.com/') +
@@ -1113,7 +1219,7 @@
     function safe(fn, label) {
         try { fn(); } catch (e) {
             initErrors.push(label + ': ' + ((e && e.message) || e));
-            console.error('[SniffieMonkey] init step failed -', label, e);
+            console.error('[GreaseySniffs] init step failed -', label, e);
         }
     }
 
@@ -1169,10 +1275,10 @@
                 gmSet(KEY.token, tok);
                 history.replaceState(null, '', window.location.pathname + window.location.search);
             }
-        } catch (e) { console.error('[SniffieMonkey] token capture failed', e); }
+        } catch (e) { console.error('[GreaseySniffs] token capture failed', e); }
     }
 
-    pageWin.__SniffieMonkey__ = {
+    pageWin.__GreaseySniffs__ = {
         version: VERSION,
         profiles: profileCache,
         chats: chatHistory,
