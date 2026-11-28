@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GreaseySniffs
 // @namespace    https://sniffies.com/
-// @version      3.0.3
+// @version      3.0.4
 // @description  Filtering, CRM, chat badges and quick phrases for Sniffies. Transport-agnostic + self-diagnosing.
 // @match        https://sniffies.com/*
 // @match        https://*.sniffies.com/*
@@ -15,7 +15,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '3.0.3';
+    const VERSION = '3.0.4';
     const pageWin = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
     const DEBUG = false;
 
@@ -228,7 +228,6 @@
                 }
             }
         } else {
-            // Also check nested profile/details sub-objects if present
             const merged = (node.profile && typeof node.profile === 'object' && !Array.isArray(node.profile))
                 ? Object.assign({}, node.profile, node)
                 : node;
@@ -354,7 +353,6 @@
         log('transports installed (fetch/XHR/WebSocket).');
     }
 
-    // Target top-level map markers and chat items (not nested inner avatar divs)
     const MARKER_SEL = [
         '.maplibregl-marker',
         '[data-testid="markerUserContainer"]',
@@ -370,7 +368,6 @@
         const out = [];
         const push = (v) => { if (v != null && looksLikeId(String(v)) && out.indexOf(String(v)) === -1) out.push(String(v)); };
         try {
-            // 1. Check inner [data-testid="markerUserContainer"] id first (Sniffies puts Mongo ObjectId here!)
             const innerUser = el.getAttribute('data-testid') === 'markerUserContainer'
                 ? el
                 : el.querySelector('[data-testid="markerUserContainer"], .marker-container.user[id]');
@@ -378,14 +375,12 @@
                 push(innerUser.id);
             }
 
-            // 2. Check element's own id and data-* attributes
             if (el.id && !/^maplibre|^marker-\d|^:r/i.test(el.id)) push(el.id);
             for (const a of el.attributes) {
                 if (ID_ATTR.test(a.name)) push(a.value);
                 else if (/^data-/.test(a.name) && /(user|profile|owner|member|uid)/i.test(a.name)) push(a.value);
             }
 
-            // 3. Check background-image URLs (e.g. https://profile.sniffiesassets.com/692865b74e821a81b227b5ec/...)
             const bgEl = el.querySelector('[style*="sniffiesassets.com"], [data-testid="cv-marker-avatar-image"]');
             if (bgEl) {
                 const st = bgEl.getAttribute('style') || '';
@@ -393,11 +388,9 @@
                 if (m) push(m[1]);
             }
 
-            // 4. Check any descendant with a 24-hex Mongo ObjectId as its id
             const idChild = el.querySelector('[id]');
             if (idChild && MONGO_ID.test(idChild.id)) push(idChild.id);
 
-            // 5. Check profile links and img[src]
             const link = el.querySelector('a[href*="/profile/"]');
             if (link) { const m = (link.getAttribute('href') || '').match(/\/profile\/([^/?#]+)/); if (m) push(m[1]); }
             const img = el.querySelector('img[src]');
@@ -706,7 +699,7 @@
         TEXTAREAS.forEach(pair => {
             const el = document.getElementById(pair[0]); if (!el) return;
             el.value = appState[pair[1]] == null ? '' : appState[pair[1]];
-            el.addEventListener('input', (e) => { appState[pair[1]] = e.target.value; saveState(); };
+            el.addEventListener('input', (e) => { appState[pair[1]] = e.target.value; saveState(); });
         });
     }
 
