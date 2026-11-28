@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SniffieMonkey
 // @namespace    https://sniffies.com/
-// @version      3.0.4
+// @version      3.0.5
 // @description  Filtering, CRM, chat badges and quick phrases for Sniffies. Transport-agnostic + self-diagnosing.
 // @match        https://sniffies.com/*
 // @match        https://*.sniffies.com/*
@@ -15,7 +15,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '3.0.4';
+    const VERSION = '3.0.5';
     const pageWin = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
     const DEBUG = false;
 
@@ -72,8 +72,7 @@
     const chatHistory = new Map();
     const markerIds = new WeakMap();
     const stats = { fetch: 0, xhr: 0, ws: 0, users: 0, chats: 0, lastUrl: '' };
-    const samplePayloads = [];
-    const seenObjectKeys = new Set();
+    const sampleUserObjects = [];
     let chatDirty = false;
     let lastTarget = null;
 
@@ -158,14 +157,14 @@
         };
     }
 
-    const ID_KEYS = ['userId', 'user_id', 'profileId', 'profile_id', 'uid', 'id', '_id'];
+    const ID_KEYS = ['userId', 'user_id', 'profileId', 'profile_id', 'uid', '_id', 'id'];
     const NAME_KEYS = ['name', 'userName', 'username', 'displayName', 'display_name', 'nickname', 'nick', 'handle', 'title', 'headline'];
     const ROLE_KEYS = [
-        'attitude', 'attitudes', 'role', 'roles', 'position', 'positions',
+        'spectrum', 'attitude', 'attitudes', 'role', 'roles', 'position', 'positions',
         'attitudeName', 'userAttitude', 'sexualAttitude', 'sexualPosition',
-        'sexual_position', 'positionName', 'roleName', 'spectrum', 'preference'
+        'sexual_position', 'positionName', 'roleName', 'preference', 'expression'
     ];
-    const DESC_KEYS = ['description', 'about', 'bio', 'aboutMe', 'about_me', 'tagline', 'interests', 'bioText', 'body', 'details'];
+    const DESC_KEYS = ['blurb', 'description', 'about', 'bio', 'aboutMe', 'about_me', 'tagline', 'interests', 'bioText', 'details'];
     const BODY_KEYS = ['message', 'body', 'text', 'content', 'msg', 'messageText'];
     const TS_KEYS = ['createdAt', 'created_at', 'timestamp', 'sentAt', 'sent_at', 'time', 'date', 'updatedAt', 'lastMessageAt'];
 
@@ -173,7 +172,11 @@
     const MONGO_ID = /^[0-9a-f]{24}$/i;
 
     function pick(obj, keys) {
-        for (const k of keys) { const v = obj[k]; if (v != null && typeof v !== 'object') return v; }
+        if (!obj || typeof obj !== 'object') return undefined;
+        for (const k of keys) {
+            const v = obj[k];
+            if (v != null && typeof v !== 'object' && String(v).trim() !== '') return v;
+        }
         return undefined;
     }
 
@@ -182,12 +185,60 @@
         const prev = profileCache.get(id) || {};
         profileCache.delete(id);
         profileCache.set(id, {
-            name: rec.name != null ? String(rec.name) : (prev.name || ''),
-            role: rec.role != null ? rec.role : (prev.role || ''),
-            roleKnown: rec.roleKnown || !!prev.roleKnown,
-            desc: rec.desc != null ? String(rec.desc) : (prev.desc || '')
+            name: (rec.name != null && String(rec.name).trim()) ? String(rec.name).trim() : (prev.name || ''),
+            role: (rec.role != null && String(rec.role).trim()) ? String(rec.role).trim() : (prev.role || ''),
+            roleKnown: !!(rec.roleKnown || prev.roleKnown),
+            desc: (rec.desc != null && String(rec.desc).trim()) ? String(rec.desc).trim() : (prev.desc || '')
         });
         stats.users++;
+    }
+
+    function extractRoleAndDesc(node) {
+        const roleParts = [];
+        const descParts = [];
+        let name;
+        let hasProfileData = false;
+
+        // Collect all sub-objects where Sniffies nests user profile fields
+        const p = (node.profile && typeof node.profile === 'object') ? node.profile : null;
+        const ext = (p && p.extended && typeof p.extended === 'object') ? p.extended :
+            ((node.extended && typeof node.extended === 'object') ? node.extended : null);
+
+        const sources = [
+            node,
+            p,
+            ext,
+            ext && ext.sexuality,
+            ext && ext.identity,
+            ext && ext.scene,
+            ext && ext.stats
+        ].filter(Boolean);
+
+        if (p || ext) hasProfileData = true;
+
+        for (const src of sources) {
+            if (!name) name = pick(src, NAME_KEYS);
+            for (const rk of ROLE_KEYS) {
+                const rv = src[rk];
+                if (rv != null) {
+                    const norm = normalizeRole(rv);
+                    if (norm && !roleParts.includes(norm)) roleParts.push(norm);
+                }
+            }
+            for (const dk of DESC_KEYS) {
+                const dv = src[dk];
+                if (typeof dv === 'string' && dv.trim() && !descParts.includes(dv.trim())) {
+                    descParts.push(dv.trim());
+                }
+            }
+        }
+
+        const role = roleParts.join(' ').trim();
+        const desc = descParts.join(' ').trim();
+        // If this payload had a profile/extended object (or explicit role), we know whether they have a role or left it Unspecified
+        const roleKnown = Boolean(role) || Boolean(ext && ext.sexuality) || Boolean(p && ('extended' in p || 'blurb' in p));
+
+        return { name, role, roleKnown, desc, hasProfileData };
     }
 
     function isMessageish(o) {
@@ -196,14 +247,11 @@
     }
 
     function walk(node, depth, budget) {
-        if (!node || typeof node !== 'object' || depth > 12) return;
+        if (!node || typeof node !== 'object' || depth > 14) return;
         if (budget.n-- <= 0) return;
         if (Array.isArray(node)) { for (const n of node) walk(n, depth + 1, budget); return; }
 
-        if (seenObjectKeys.size < 120) {
-            for (const k of Object.keys(node)) seenObjectKeys.add(k);
-        }
-
+        // If node wraps `{ user: { data: { _id, profile: ... } } }` or `{ data: { _id, profile: ... } }`
         if (isMessageish(node)) {
             const peerCandidates = [
                 node.senderId, node.sender_id,
@@ -228,25 +276,22 @@
                 }
             }
         } else {
-            const merged = (node.profile && typeof node.profile === 'object' && !Array.isArray(node.profile))
-                ? Object.assign({}, node.profile, node)
-                : node;
-
-            const idRaw = pick(merged, ID_KEYS);
-            const name = pick(merged, NAME_KEYS);
-            let role, roleKnown = false;
-            for (const k of ROLE_KEYS) {
-                const v = merged[k];
-                if (v != null && (typeof v !== 'object' || Array.isArray(v) || Object.keys(v).length > 0)) {
-                    role = v;
-                    roleKnown = true;
-                    break;
+            const idRaw = pick(node, ID_KEYS) || (node.data && typeof node.data === 'object' ? pick(node.data, ID_KEYS) : undefined);
+            const targetNode = (node.data && typeof node.data === 'object' && node.data.profile) ? node.data : node;
+            if (idRaw != null && looksLikeId(String(idRaw))) {
+                const info = extractRoleAndDesc(targetNode);
+                if (MONGO_ID.test(String(idRaw)) || info.hasProfileData || info.name || info.role || info.desc) {
+                    if (sampleUserObjects.length < 3 && (info.hasProfileData || info.role || info.desc)) {
+                        try { sampleUserObjects.push(JSON.stringify(targetNode).slice(0, 700)); } catch (e) { }
+                    }
+                    cacheUser({
+                        id: idRaw,
+                        name: info.name,
+                        role: info.role,
+                        roleKnown: info.roleKnown,
+                        desc: info.desc
+                    });
                 }
-            }
-            const desc = pick(merged, DESC_KEYS);
-            if (idRaw != null && looksLikeId(String(idRaw)) &&
-                (MONGO_ID.test(String(idRaw)) || name !== undefined || roleKnown || (typeof desc === 'string' && desc))) {
-                cacheUser({ id: idRaw, name, role, roleKnown, desc });
             }
         }
 
@@ -255,17 +300,14 @@
 
     const SKIP_URL = /sentry\.io|google-analytics|googletagmanager|hotjar|doubleclick|amplitude|mixpanel|googleapis\.com/i;
 
-    function ingestData(data, url, source, rawSample) {
+    function ingestData(data, url, source) {
         if (!data || typeof data !== 'object') return;
         stats[source] = (stats[source] || 0) + 1;
         stats.lastUrl = url || '';
-        if (rawSample && samplePayloads.length < 6 && rawSample.length > 80) {
-            samplePayloads.push('[' + source + '] ' + rawSample.slice(0, 600));
-        }
-        const beforeUsers = profileCache.size;
+        const beforeUsers = stats.users;
         const beforeChats = chatHistory.size;
-        walk(data, 0, { n: 40000 });
-        if (profileCache.size !== beforeUsers || chatHistory.size !== beforeChats) scheduleFilter();
+        walk(data, 0, { n: 50000 });
+        if (stats.users !== beforeUsers || chatHistory.size !== beforeChats) scheduleFilter();
         if (DEBUG) log(source, url, 'users:', profileCache.size, 'chats:', chatHistory.size);
     }
 
@@ -278,14 +320,14 @@
         if (c !== 123 && c !== 91) return;
         let data;
         try { data = JSON.parse(clean); } catch (e) { return; }
-        ingestData(data, url, source, clean);
+        ingestData(data, url, source);
     }
 
     function readBody(xhr, url) {
         try {
             if (url && SKIP_URL.test(url)) return;
             if (xhr.responseType === 'json') {
-                if (xhr.response) ingestData(xhr.response, url, 'xhr', JSON.stringify(xhr.response).slice(0, 600));
+                if (xhr.response) ingestData(xhr.response, url, 'xhr');
                 return;
             }
             if (xhr.responseType && xhr.responseType !== 'text') return;
@@ -437,7 +479,7 @@
         return p && p.name ? p.name : ('#' + String(id).slice(0, 6));
     }
 
-    let filterQueued = false, applying = false, mutations = 0;
+    let filterQueued = false, applying = false, mutations = 0, hiddenCount = 0;
 
     function scheduleFilter() {
         if (filterQueued) return;
@@ -448,18 +490,22 @@
     function applyFilters() {
         if (!document.body) return;
         applying = true;
+        let hCount = 0;
         try {
             const markers = document.querySelectorAll(MARKER_SEL);
             const now = Date.now(), day = 86400000;
-            for (let i = 0; i < markers.length; i++) filterOne(markers[i], now, day);
+            for (let i = 0; i < markers.length; i++) {
+                if (filterOne(markers[i], now, day)) hCount++;
+            }
+            hiddenCount = hCount;
         } finally { applying = false; }
     }
 
     function filterOne(marker, now, day) {
-        if (marker.parentElement && marker.parentElement.closest(MARKER_SEL)) return;
+        if (marker.parentElement && marker.parentElement.closest(MARKER_SEL)) return false;
         const id = resolveId(marker);
-        if (!id) return;
-        if (!appState.enabled) { marker.classList.remove('gs-hide', 'gs-ring'); removeBadge(marker); return; }
+        if (!id) return false;
+        if (!appState.enabled) { marker.classList.remove('gs-hide', 'gs-ring'); removeBadge(marker); return false; }
 
         let hide = !!hiddenProfiles[id], ring = false;
 
@@ -493,11 +539,17 @@
         }
         if (!hide && appState.showOnlyChats && chatHistory.size && !last) hide = true;
 
-        if (hide) { marker.classList.add('gs-hide'); marker.classList.remove('gs-ring'); removeBadge(marker); return; }
+        if (hide) {
+            marker.classList.add('gs-hide');
+            marker.classList.remove('gs-ring');
+            removeBadge(marker);
+            return true;
+        }
 
         marker.classList.remove('gs-hide');
         marker.classList.toggle('gs-ring', ring);
         updateBadge(marker, last, now);
+        return false;
     }
 
     function removeBadge(marker) { const b = marker.querySelector(':scope > .gs-badge'); if (b) b.remove(); }
@@ -656,7 +708,7 @@
         const s = document.createElement('style');
         s.id = 'gs-style';
         s.textContent =
-            '.gs-hide{display:none !important}' +
+            '.gs-hide{display:none !important;visibility:hidden !important;pointer-events:none !important}' +
             '.gs-ring{box-shadow:0 0 0 3px rgba(255,214,10,.92) !important;border-radius:9999px !important}' +
             '.gs-badge{position:absolute;top:-9px;right:-9px;background:rgba(9,16,28,.93);color:#78d6ff;' +
             'padding:1px 6px;border-radius:10px;font:10px system-ui,sans-serif;pointer-events:none;z-index:60}' +
@@ -699,7 +751,7 @@
         TEXTAREAS.forEach(pair => {
             const el = document.getElementById(pair[0]); if (!el) return;
             el.value = appState[pair[1]] == null ? '' : appState[pair[1]];
-            el.addEventListener('input', (e) => { appState[pair[1]] = e.target.value; saveState(); });
+            el.addEventListener('input', (e) => { appState[pair[1]] = e.target.value; saveState(); scheduleFilter(); });
         });
     }
 
@@ -711,7 +763,7 @@
     function updateStats() {
         const l = document.getElementById('gs-launcher');
         if (l) {
-            const txt = 'GS v' + VERSION + ' U' + profileCache.size + ' C' + chatHistory.size;
+            const txt = 'GS v' + VERSION + ' U' + profileCache.size + ' H' + hiddenCount;
             if (l.textContent !== txt) l.textContent = txt;
         }
         const allMarkers = document.querySelectorAll(MARKER_SEL);
@@ -732,30 +784,33 @@
         } catch (e) { resolved = -1; }
         const s = document.getElementById('gs-stats');
         if (s) {
-            s.innerHTML = 'v' + VERSION + ' | markers <b>' + topMarkers.length + '</b> | id-resolved <b>' + resolved +
-                '</b> (cached: <b>' + matchedCache + '</b>) | users <b>' + profileCache.size + '</b> | chatted <b>' + chatHistory.size + '</b><br>' +
-                'payloads fetch:' + stats.fetch + ' xhr:' + stats.xhr + ' ws:' + stats.ws + ' | mutations:' + mutations;
+            s.innerHTML = 'v' + VERSION + ' | markers <b>' + topMarkers.length + '</b> | hidden <b>' + hiddenCount +
+                '</b> | cached <b>' + matchedCache + '/' + resolved + '</b> | users <b>' + profileCache.size + '</b><br>' +
+                'payloads fetch:' + stats.fetch + ' xhr:' + stats.xhr + ' ws:' + stats.ws + ' | chats:' + chatHistory.size;
         }
         const dg = document.getElementById('gs-diag');
         if (!dg) return;
         try {
             const roles = new Map();
-            profileCache.forEach(p => { const r = normalizeRole(p.role) || '(none)'; roles.set(r, (roles.get(r) || 0) + 1); });
-            const top = [...roles.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(e => e[0] + ' x' + e[1]).join('\n') || '(none yet)';
-            const m0 = topMarkers[0];
-            const sampleUsers = [...profileCache.entries()].slice(0, 3).map(e => e[0] + ': ' + JSON.stringify(e[1])).join('\n');
+            let withRole = 0, withDesc = 0;
+            profileCache.forEach(p => {
+                const r = normalizeRole(p.role) || (p.roleKnown ? '(unspecified)' : '(none)');
+                roles.set(r, (roles.get(r) || 0) + 1);
+                if (p.role) withRole++;
+                if (p.desc) withDesc++;
+            });
+            const top = [...roles.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(e => e[0] + ' x' + e[1]).join('\n') || '(none yet)';
+            const richUsers = [...profileCache.entries()].filter(e => e[1].role || e[1].desc).slice(0, 5)
+                .map(e => e[0] + ': ' + JSON.stringify(e[1])).join('\n');
             dg.textContent =
                 'version   ' + VERSION + '\n' +
                 'Transports  fetch=' + stats.fetch + '  xhr=' + stats.xhr + '  ws=' + stats.ws + '\n' +
-                'Users parsed=' + stats.users + ' (cached=' + profileCache.size + ')  chat events=' + stats.chats + '\n' +
-                'markers=' + topMarkers.length + '  resolved=' + resolved + '  matchedCache=' + matchedCache + '\n' +
+                'Users cached=' + profileCache.size + ' (withRole=' + withRole + ', withDesc=' + withDesc + ')\n' +
+                'markers=' + topMarkers.length + '  resolved=' + resolved + '  hidden=' + hiddenCount + '\n' +
                 'Last payload URL: ' + (stats.lastUrl || '(none)') + '\n\n' +
                 'Roles seen:\n' + top + '\n\n' +
-                'Sample cached users:\n' + (sampleUsers || '(none)') + '\n\n' +
-                'Object keys seen in payloads:\n' + [...seenObjectKeys].slice(0, 80).join(', ') + '\n\n' +
-                'Sample payloads:\n' + (samplePayloads.slice(0, 3).join('\n---\n') || '(none)') + '\n\n' +
-                'Marker id candidates (first marker):\n' +
-                (m0 ? JSON.stringify(candidatesFor(m0)) : '(no markers on screen)');
+                'Sample users with role/desc:\n' + (richUsers || '(none yet)') + '\n\n' +
+                'Sample raw user objects:\n' + (sampleUserObjects.join('\n---\n') || '(none yet)');
         } catch (e) {
             dg.textContent = 'diagnostic threw: ' + ((e && e.message) || e) +
                 '\nversion ' + VERSION + ' | fetch:' + stats.fetch + ' xhr:' + stats.xhr + ' ws:' + stats.ws;
@@ -846,7 +901,7 @@
 
         const l = document.createElement('button');
         l.id = 'gs-launcher';
-        l.textContent = 'GS v' + VERSION + ' U0 C0';
+        l.textContent = 'GS v' + VERSION + ' U0 H0';
         l.style.cssText = 'position:fixed;bottom:18px;left:18px;z-index:999999;background:rgba(15,20,30,.95);' +
             'color:#eef4ff;border:1px solid rgba(255,255,255,.2);border-radius:20px;padding:8px 14px;' +
             'font:bold 12px system-ui,sans-serif;cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,.5)';
@@ -917,7 +972,7 @@
 
             '<div id="gs-p-diag" class="gs-panel" style="display:none">' +
             '<strong>Diagnose</strong>' +
-            '<p style="font-size:11px;color:#8ea0ba;margin:4px 0 8px">Click Copy report and paste it to see payload keys and resolved markers.</p>' +
+            '<p style="font-size:11px;color:#8ea0ba;margin:4px 0 8px">Click Copy report and paste it to see roles and user structures.</p>' +
             '<div id="gs-diag" class="gs-mono"></div>' +
             '<div style="margin-top:8px;display:flex;gap:6px">' +
             '<button id="gs-copy" class="gs-btn2">Copy report</button>' +
