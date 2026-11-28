@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GreaseySniffs
 // @namespace    https://sniffies.com/
-// @version      3.0.1
+// @version      3.0.2
 // @description  Filtering, CRM, chat badges and quick phrases for Sniffies. Transport-agnostic + self-diagnosing.
 // @match        https://sniffies.com/*
 // @match        https://*.sniffies.com/*
@@ -15,7 +15,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '3.0.1';
+    const VERSION = '3.0.2';
     const pageWin = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
     const DEBUG = false;
 
@@ -83,7 +83,15 @@
         }
     })();
 
-    function trimMap(map, max) { let n = 0; for (const k of map.keys()) { if (++n > max) map.delete(k); } }
+    function trimMap(map, max) {
+        const excess = map.size - max;
+        if (excess <= 0) return;
+        let i = 0;
+        for (const k of map.keys()) {
+            if (i++ >= excess) break;
+            map.delete(k);
+        }
+    }
 
     function showBanner(msg) {
         const go = () => {
@@ -165,6 +173,7 @@
     function cacheUser(rec) {
         const id = String(rec.id);
         const prev = profileCache.get(id) || {};
+        profileCache.delete(id);
         profileCache.set(id, {
             name: rec.name != null ? String(rec.name) : (prev.name || ''),
             role: rec.role != null ? rec.role : (prev.role || ''),
@@ -184,24 +193,40 @@
         if (budget.n-- <= 0) return;
         if (Array.isArray(node)) { for (const n of node) walk(n, depth + 1, budget); return; }
 
-        const senderId = node.senderId ?? node.sender_id ??
-            (node.sender && typeof node.sender === 'object' ? node.sender.id : node.sender);
-
-        if (senderId != null && looksLikeId(String(senderId)) && isMessageish(node)) {
+        if (isMessageish(node)) {
+            const peerCandidates = [
+                node.senderId, node.sender_id,
+                node.sender && typeof node.sender === 'object' ? node.sender.id : node.sender,
+                node.recipientId, node.recipient_id,
+                node.receiverId, node.receiver_id,
+                node.toUserId, node.partnerId, node.participantId
+            ];
             let t = null;
             for (const k of TS_KEYS) { t = parseTs(node[k]); if (t) break; }
             if (t) {
-                const id = String(senderId);
-                if (t > (chatHistory.get(id) || 0)) { chatHistory.set(id, t); chatDirty = true; stats.chats++; }
+                for (const rawId of peerCandidates) {
+                    if (rawId != null && looksLikeId(String(rawId))) {
+                        const id = String(rawId);
+                        if (t > (chatHistory.get(id) || 0)) {
+                            chatHistory.delete(id);
+                            chatHistory.set(id, t);
+                            chatDirty = true;
+                            stats.chats++;
+                        }
+                    }
+                }
             }
-        }
-
-        if (!isMessageish(node)) {
+        } else {
             const idRaw = pick(node, ID_KEYS);
             const name = pick(node, NAME_KEYS);
             let role, roleKnown = false;
             for (const k of ROLE_KEYS) {
-                if (node[k] != null && typeof node[k] !== 'object') { role = node[k]; roleKnown = true; break; }
+                const v = node[k];
+                if (v != null && (typeof v !== 'object' || Array.isArray(v) || Object.keys(v).length > 0)) {
+                    role = v;
+                    roleKnown = true;
+                    break;
+                }
             }
             const desc = pick(node, DESC_KEYS);
             if (idRaw != null && looksLikeId(String(idRaw)) &&
@@ -215,13 +240,8 @@
 
     const SKIP_URL = /sentry\.io|google-analytics|googletagmanager|hotjar|doubleclick|amplitude|mixpanel|googleapis\.com/i;
 
-    function ingest(text, url, source) {
-        if (url && SKIP_URL.test(url)) return;
-        if (typeof text !== 'string' || !text || text.length > 4e6) return;
-        const c = text.charCodeAt(0);
-        if (c !== 123 && c !== 91) return;
-        let data;
-        try { data = JSON.parse(text); } catch (e) { return; }
+    function ingestData(data, url, source) {
+        if (!data || typeof data !== 'object') return;
         stats[source] = (stats[source] || 0) + 1;
         stats.lastUrl = url || '';
         const before = chatHistory.size;
@@ -230,8 +250,25 @@
         if (DEBUG) log(source, url, 'users:', profileCache.size, 'chats:', chatHistory.size);
     }
 
+    function ingest(text, url, source) {
+        if (url && SKIP_URL.test(url)) return;
+        if (typeof text !== 'string' || !text || text.length > 4e6) return;
+        const clean = text.replace(/^\d+/, '').trimStart();
+        if (!clean) return;
+        const c = clean.charCodeAt(0);
+        if (c !== 123 && c !== 91) return;
+        let data;
+        try { data = JSON.parse(clean); } catch (e) { return; }
+        ingestData(data, url, source);
+    }
+
     function readBody(xhr, url) {
         try {
+            if (url && SKIP_URL.test(url)) return;
+            if (xhr.responseType === 'json') {
+                if (xhr.response) ingestData(xhr.response, url, 'xhr');
+                return;
+            }
             if (xhr.responseType && xhr.responseType !== 'text') return;
             if (xhr.responseText) ingest(xhr.responseText, url, 'xhr');
         } catch (e) { }
@@ -329,16 +366,20 @@
         if (!isEl(el)) return '';
         let rec = markerIds.get(el);
         if (!rec) { rec = { id: '', candidates: [], sig: '' }; markerIds.set(el, rec); }
-        if (!rec.candidates.length) {
-            const sig = (typeof el.className === 'string' ? el.className : '') + '|' +
-                el.attributes.length + '|' + (el.firstElementChild ? el.firstElementChild.outerHTML.length : 0);
-            if (sig !== rec.sig) { rec.sig = sig; rec.candidates = candidatesFor(el); }
+        const img = el.querySelector('img[src]');
+        const sig = (typeof el.className === 'string' ? el.className : '') + '|' +
+            el.attributes.length + '|' + (img ? img.getAttribute('src') : '');
+        if (sig !== rec.sig) {
+            rec.sig = sig;
+            rec.candidates = candidatesFor(el);
+            rec.id = '';
         }
-        if (rec.candidates.length === 1) return rec.candidates[0];
+        if (rec.id && profileCache.has(rec.id)) return rec.id;
+        if (rec.candidates.length === 1) return (rec.id = rec.candidates[0]);
         if (rec.candidates.length > 1) {
             if (profileCache.size) {
                 const hit = rec.candidates.find(c => profileCache.has(c));
-                if (hit) { rec.id = hit; return hit; }
+                if (hit) return (rec.id = hit);
             }
             if (!rec.id) rec.id = rec.candidates[0];
             return rec.id;
@@ -370,6 +411,7 @@
     }
 
     function filterOne(marker, now, day) {
+        if (marker.parentElement && marker.parentElement.closest(MARKER_SEL)) return;
         const id = resolveId(marker);
         if (!id) return;
         if (!appState.enabled) { marker.classList.remove('gs-hide', 'gs-ring'); removeBadge(marker); return; }
@@ -927,9 +969,13 @@
             hiddenProfiles = Object.assign(hiddenProfiles, d.hiddenProfiles || {});
             Object.entries(d.chatHistory || {}).forEach(e => {
                 const t = Number(e[1]) || 0;
-                if (t > (chatHistory.get(e[0]) || 0)) chatHistory.set(e[0], t);
+                if (t > (chatHistory.get(e[0]) || 0)) {
+                    chatHistory.delete(e[0]);
+                    chatHistory.set(e[0], t);
+                    chatDirty = true;
+                }
             });
-            saveState(); saveNotes(); saveBookmarks(); saveHidden();
+            saveState(); saveNotes(); saveBookmarks(); saveHidden(); persistChats();
             syncControls(); renderCRM(); scheduleFilter();
             syncStatus('Restored');
         } catch (e) { syncStatus('Download failed'); }
@@ -961,6 +1007,11 @@
     function startObserver() {
         const mo = new MutationObserver(recs => {
             if (applying) return;
+            const relevant = recs.some(r => {
+                const t = r.target;
+                return isEl(t) && !t.classList.contains('gs-badge') && !t.closest('#gs-dash, #gs-launcher, .gs-menu, #gs-banner');
+            });
+            if (!relevant) return;
             mutations += recs.length;
             scheduleFilter();
         });
