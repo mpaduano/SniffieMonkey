@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GreaseySniffs
 // @namespace    https://sniffies.com/
-// @version      3.0
+// @version      3.0.1
 // @description  Filtering, CRM, chat badges and quick phrases for Sniffies. Transport-agnostic + self-diagnosing.
 // @match        https://sniffies.com/*
 // @match        https://*.sniffies.com/*
@@ -15,7 +15,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '3.0.0';
+    const VERSION = '3.0.1';
     const pageWin = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
     const DEBUG = false;
 
@@ -70,6 +70,11 @@
 
     const profileCache = new Map();
     const chatHistory = new Map();
+    const markerIds = new WeakMap();
+    const stats = { fetch: 0, xhr: 0, ws: 0, users: 0, chats: 0, lastUrl: '' };
+    let chatDirty = false;
+    let lastTarget = null;
+
     (function loadChats() {
         const raw = gmGet(KEY.chats, {}) || {};
         for (const k of Object.keys(raw)) {
@@ -209,10 +214,10 @@
     }
 
     const SKIP_URL = /sentry\.io|google-analytics|googletagmanager|hotjar|doubleclick|amplitude|mixpanel|googleapis\.com/i;
-    
+
     function ingest(text, url, source) {
+        if (url && SKIP_URL.test(url)) return;
         if (typeof text !== 'string' || !text || text.length > 4e6) return;
-        const SKIP_URL = /sentry\.io|google-analytics|googletagmanager|hotjar|doubleclick|amplitude|mixpanel|googleapis\.com/i;
         const c = text.charCodeAt(0);
         if (c !== 123 && c !== 91) return;
         let data;
@@ -619,7 +624,7 @@
     function updateStats() {
         const l = document.getElementById('gs-launcher');
         if (l) {
-            const txt = 'GS v3.0 U' + profileCache.size + ' C' + chatHistory.size;
+            const txt = 'GS v' + VERSION + ' U' + profileCache.size + ' C' + chatHistory.size;
             if (l.textContent !== txt) l.textContent = txt;
         }
         const markers = document.querySelectorAll(MARKER_SEL);
@@ -655,6 +660,18 @@
             dg.textContent = 'diagnostic threw: ' + ((e && e.message) || e) +
                 '\nversion ' + VERSION + ' | fetch:' + stats.fetch + ' xhr:' + stats.xhr + ' ws:' + stats.ws;
         }
+    }
+
+    function updateBookmarkBtn(id) {
+        const bm = document.getElementById('gs-bm-toggle');
+        if (!bm) return;
+        if (!id) {
+            bm.disabled = true;
+            bm.textContent = '☆ Bookmark';
+            return;
+        }
+        bm.disabled = false;
+        bm.textContent = bookmarkedProfiles[id] ? '★ Bookmarked' : '☆ Bookmark';
     }
 
     function renderCRM() {
@@ -710,13 +727,14 @@
     function openCRM(id) {
         const dash = document.getElementById('gs-dash');
         if (dash) dash.style.display = 'flex';
-        switchTab('gs-crm');
+        switchTab('gs-p-crm');
         const ta = document.getElementById('gs-quicknote');
         if (ta && id) {
             ta.dataset.id = id;
             ta.value = profileNotes[id] || '';
             ta.placeholder = 'Note for ' + markerName(id) + '...';
         }
+        updateBookmarkBtn(id || (ta && ta.dataset.id) || '');
     }
 
     function injectUI() {
@@ -728,7 +746,7 @@
 
         const l = document.createElement('button');
         l.id = 'gs-launcher';
-        l.textContent = 'GS U0 C0';
+        l.textContent = 'GS v' + VERSION + ' U0 C0';
         l.style.cssText = 'position:fixed;bottom:18px;left:18px;z-index:999999;background:rgba(15,20,30,.95);' +
             'color:#eef4ff;border:1px solid rgba(255,255,255,.2);border-radius:20px;padding:8px 14px;' +
             'font:bold 12px system-ui,sans-serif;cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,.5)';
@@ -765,20 +783,20 @@
             '<div style="margin-top:8px;padding-left:10px;border-left:2px solid rgba(255,255,255,.08)">' +
             grid([['gs-hideSubBottom', 'Sub Bottom'], ['gs-hidePowerBottom', 'Power Bottom'],
             ['gs-hidePassiveTop', 'Passive Top'], ['gs-hideDomTopBreeder', 'Dom Top (Breeder)']]) + '</div>' +
-            note('Subcategory toggles hide only that exact type.') +
+            note('Subcategory toggles hide only that exact type.') + '</div>' +
             box('Chats') +
             '<div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;font-size:12px">' +
             '<label><input type="checkbox" id="gs-showChatAges"> Show chat-age badges</label>' +
             '<label><input type="checkbox" id="gs-hideRecentChats24h"> Hide chatted (last 24h)</label>' +
             '<label><input type="checkbox" id="gs-hideAnyChats"> Hide chatted (ever)</label>' +
-            '<label><input type="checkbox" id="gs-showOnlyChats"> Show ONLY chatted</label></div>' +
+            '<label><input type="checkbox" id="gs-showOnlyChats"> Show ONLY chatted</label></div></div>' +
             box('Text filters (name + bio)') +
             '<div class="gs-row"><strong style="font-size:12px">Exclude to hide</strong>' +
             '<label style="font-size:11px"><input type="checkbox" id="gs-exEnabled"> on</label></div>' +
             '<textarea id="gs-exTerms" style="' + INLINE + 'height:46px;margin-top:4px" placeholder="one phrase per line"></textarea>' +
             '<div class="gs-row" style="margin-top:8px"><strong style="font-size:12px">Include to ring</strong>' +
             '<label style="font-size:11px"><input type="checkbox" id="gs-inEnabled"> on</label></div>' +
-            '<textarea id="gs-inTerms" style="' + INLINE + 'height:46px;margin-top:4px" placeholder="one phrase per line"></textarea>' +
+            '<textarea id="gs-inTerms" style="' + INLINE + 'height:46px;margin-top:4px" placeholder="one phrase per line"></textarea></div>' +
             '</div>' +
 
             '<div id="gs-p-phrases" class="gs-panel" style="display:none">' +
@@ -788,7 +806,9 @@
 
             '<div id="gs-p-crm" class="gs-panel" style="display:none">' +
             '<div class="gs-row" style="margin-bottom:10px"><strong>Bookmarks and Notes</strong>' +
-            '<button id="gs-refresh" class="gs-btn2">Refresh</button></div>' +
+            '<div style="display:flex;gap:6px">' +
+            '<button id="gs-bm-toggle" class="gs-btn2" disabled>☆ Bookmark</button>' +
+            '<button id="gs-refresh" class="gs-btn2">Refresh</button></div></div>' +
             '<div style="font-size:11px;color:#8ea0ba;margin-bottom:6px">Quick note - use right-click, then Bookmark / Note.</div>' +
             '<textarea id="gs-quicknote" data-id="" style="' + INLINE + 'height:52px;margin-bottom:10px" placeholder="pick a profile first..."></textarea>' +
             '<div id="gs-crm" style="display:flex;flex-direction:column;gap:7px;font-size:12px;max-height:190px;overflow-y:auto"></div>' +
@@ -831,12 +851,23 @@
             if (navigator.clipboard) navigator.clipboard.writeText(t).then(() => showBanner('Report copied.'));
         };
         d.querySelectorAll('.gs-tab').forEach(t => { t.onclick = () => switchTab(t.dataset.target); });
+        d.querySelector('#gs-bm-toggle').onclick = () => {
+            const ta = document.getElementById('gs-quicknote');
+            const id = ta && ta.dataset.id;
+            if (!id) return;
+            if (bookmarkedProfiles[id]) delete bookmarkedProfiles[id];
+            else bookmarkedProfiles[id] = { added: Date.now() };
+            saveBookmarks();
+            updateBookmarkBtn(id);
+            renderCRM();
+        };
         d.querySelector('#gs-quicknote').addEventListener('input', (e) => {
             const id = e.target.dataset.id;
             if (!id) return;
             const v = e.target.value.trim();
             if (v) profileNotes[id] = v; else delete profileNotes[id];
             saveNotes();
+            renderCRM();
         });
 
         bindControls();
@@ -937,20 +968,25 @@
     }
 
     function persistChats() {
-        if (chatDirty) { chatDirty = false; gmSet(KEY.chats, Object.fromEntries(chatHistory)); }
+        if (chatDirty) {
+            chatDirty = false;
+            trimMap(chatHistory, 5000);
+            gmSet(KEY.chats, Object.fromEntries(chatHistory));
+        }
+        trimMap(profileCache, 5000);
     }
 
     function init() {
         safe(injectStyles, 'styles');
         safe(injectUI, 'ui');
         safe(startObserver, 'observer');
-        safe(() => setInterval(() => {
-            try { scheduleFilter(); updateStats(); } catch (e) { console.error(e); }
-        }, 2000), 'tick');
+        safe(() => window.addEventListener('beforeunload', persistChats), 'beforeunload');
         safe(() => setInterval(() => {
             try {
                 if (!document.getElementById('gs-launcher') || !document.getElementById('gs-dash')) injectUI();
-                scheduleFilter(); updateStats();
+                scheduleFilter();
+                updateStats();
+                persistChats();
             } catch (e) { console.error(e); }
         }, 2000), 'tick');
     }
