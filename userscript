@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         GreaseySniffs
+// @name         SniffieMonkey
 // @namespace    https://sniffies.com/
 // @version      3.0.7
 // @description  Filtering, CRM, chat badges and quick phrases for Sniffies. Transport-agnostic + self-diagnosing.
@@ -19,17 +19,17 @@
     const pageWin = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
     const DEBUG = false;
 
-    const log = (...a) => console.log('[GreaseySniffs]', ...a);
-    const warn = (...a) => console.warn('[GreaseySniffs]', ...a);
+    const log = (...a) => console.log('[SniffieMonkey]', ...a);
+    const warn = (...a) => console.warn('[SniffieMonkey]', ...a);
 
-    if (pageWin.__GreaseySniffs_ACTIVE__) {
-        console.error('[GreaseySniffs] Another copy is already running. Disable older copies and reload.');
-        const banner = () => showBanner('Duplicate GreaseySniffs detected - disable older versions, then reload.');
+    if (pageWin.__SniffieMonkey_ACTIVE__) {
+        console.error('[SniffieMonkey] Another copy is already running. Disable older copies and reload.');
+        const banner = () => showBanner('Duplicate SniffieMonkey detected - disable older versions, then reload.');
         if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', banner, { once: true });
         else banner();
         return;
     }
-    pageWin.__GreaseySniffs_ACTIVE__ = true;
+    pageWin.__SniffieMonkey_ACTIVE__ = true;
 
     const KEY = {
         state: 'sniffiesSoftFilterState_v2',
@@ -421,7 +421,7 @@
                 hooked.__gs = true;
                 pageWin.fetch = hooked;
             }
-        } catch (e) { console.error('[GreaseySniffs] fetch hook failed', e); }
+        } catch (e) { console.error('[SniffieMonkey] fetch hook failed', e); }
 
         try {
             const proto = pageWin.XMLHttpRequest && pageWin.XMLHttpRequest.prototype;
@@ -438,7 +438,7 @@
                 pSend.__gs = true;
                 proto.send = pSend;
             }
-        } catch (e) { console.error('[GreaseySniffs] XHR hook failed', e); }
+        } catch (e) { console.error('[SniffieMonkey] XHR hook failed', e); }
 
         try {
             const Native = pageWin.WebSocket;
@@ -460,7 +460,7 @@
                 Patched.__gs = true;
                 pageWin.WebSocket = Patched;
             }
-        } catch (e) { console.error('[GreaseySniffs] WebSocket hook failed', e); }
+        } catch (e) { console.error('[SniffieMonkey] WebSocket hook failed', e); }
 
         log('transports installed (fetch/XHR/WebSocket).');
     }
@@ -743,7 +743,7 @@
             lastTarget = { id, t: Date.now() };
             e.preventDefault();
             showCtx(e.clientX, e.clientY, id);
-        } catch (err) { console.error('[GreaseySniffs] contextmenu', err); }
+        } catch (err) { console.error('[SniffieMonkey] contextmenu', err); }
     }, true);
 
     document.addEventListener('click', (e) => {
@@ -1039,7 +1039,7 @@
 
         const l = document.createElement('button');
         l.id = 'gs-launcher';
-        l.title = 'Drag to move, click to open GreaseySniffs';
+        l.title = 'Drag to move, click to open SniffieMonkey';
         l.textContent = 'GS v' + VERSION + ' U0 H0 C0';
         // Placed at top-right (left of top-right controls) by default so it never covers the bottom-left Mail/Inbox icon!
         const posCss = (launcherPos && typeof launcherPos.left === 'number' && typeof launcherPos.top === 'number')
@@ -1064,7 +1064,7 @@
 
         d.innerHTML =
             '<div class="gs-row" style="padding:11px 14px;border-bottom:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.05)">' +
-            '<strong style="font-size:14px">GreaseySniffs v' + VERSION + '</strong>' +
+            '<strong style="font-size:14px">SniffieMonkey v' + VERSION + '</strong>' +
             '<button id="gs-close" class="gs-btn2">✕</button></div>' +
             '<div style="display:flex;border-bottom:1px solid rgba(255,255,255,.1)">' + tabs + '</div>' +
             '<div style="padding:14px;overflow-y:auto;flex:1">' +
@@ -1148,7 +1148,7 @@
         d.querySelector('#gs-refresh').onclick = () => { renderCRM(); updateStats(); };
         d.querySelector('#gs-rescan').onclick = () => { scheduleFilter(); updateStats(); };
         d.querySelector('#gs-copy').onclick = () => {
-            const t = 'GreaseySniffs v' + VERSION + '\n' + document.getElementById('gs-diag').textContent;
+            const t = 'SniffieMonkey v' + VERSION + '\n' + document.getElementById('gs-diag').textContent;
             if (navigator.clipboard) navigator.clipboard.writeText(t).then(() => showBanner('Report copied.'));
         };
         d.querySelectorAll('.gs-tab').forEach(t => { t.onclick = () => switchTab(t.dataset.target); });
@@ -1178,7 +1178,7 @@
     }
 
     const CLIENT_ID = 'YOUR_CLIENT_ID.apps.googleusercontent.com';
-    const FILE = 'GreaseySniffs_backup.json';
+    const FILE = 'SniffieMonkey_backup.json';
     const authHeaders = () => ({ Authorization: 'Bearer ' + driveToken, 'Content-Type': 'application/json' });
     const loginUrl = () => 'https://accounts.google.com/o/oauth2/v2/auth?client_id=' + CLIENT_ID +
         '&redirect_uri=' + encodeURIComponent('https://sniffies.com/') +
@@ -1259,7 +1259,7 @@
     function safe(fn, label) {
         try { fn(); } catch (e) {
             initErrors.push(label + ': ' + ((e && e.message) || e));
-            console.error('[GreaseySniffs] init step failed -', label, e);
+            console.error('[SniffieMonkey] init step failed -', label, e);
         }
     }
 
@@ -1315,10 +1315,10 @@
                 gmSet(KEY.token, tok);
                 history.replaceState(null, '', window.location.pathname + window.location.search);
             }
-        } catch (e) { console.error('[GreaseySniffs] token capture failed', e); }
+        } catch (e) { console.error('[SniffieMonkey] token capture failed', e); }
     }
 
-    pageWin.__GreaseySniffs__ = {
+    pageWin.__SniffieMonkey__ = {
         version: VERSION,
         profiles: profileCache,
         chats: chatHistory,
